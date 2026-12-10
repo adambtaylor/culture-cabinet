@@ -1,22 +1,25 @@
 """Normal native handlers with one isolated, fictional card publication."""
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
-from contextlib import ExitStack
 from html.parser import HTMLParser
+import hashlib
 import http.cookiejar
 import json
+import fcntl
 import os
 from pathlib import Path
 import select
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import uuid
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.error import HTTPError
 from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
-import uuid
 from unittest import SkipTest
 from unittest.mock import patch
 
@@ -37,18 +40,65 @@ BRIDGE_PORT = 52317
 BRIDGE_METHOD = 'shelf.tests.test_card_slot_walkthrough_fixture.CardSlotWalkthroughFixtureTests.test_foreground_normal_app_bridge'
 BRIDGE_BINDING = 'RUN CARD61-U3 SYNTHETIC FOREGROUND'
 BRIDGE_LIFETIME_SECONDS = 20
+BRIDGE_CLEANUP_MARGIN_SECONDS = 0.05
+FIXTURE_BASE_REVISION = '98928b3ed4fe84f46c7b16026718bd9133987510'
+STAGE1_REVIEW_V3_HELPER_SHA256 = '7e565fa0b832bfbcdbb7ca064a97dea7a60e05b4527fd21f8d2d82ba98764fa3'
 
 
 class BridgeFailure(RuntimeError):
     pass
 
 
+class _ActiveRequestExpired(BaseException):
+    pass
+
+
+@contextmanager
+def _absolute_deadline(deadline):
+    """Interrupt synchronous startup/handling at the fixture's existing expiry."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise BridgeFailure('FIXTURE_LIFETIME_EXPIRED')
+    old_delay, old_interval = signal.getitimer(signal.ITIMER_REAL)
+    if old_delay or old_interval:
+        raise BridgeFailure('PROCESS_TIMER_ALREADY_ACTIVE')
+    old_handler = signal.getsignal(signal.SIGALRM)
+    expired = [False]
+
+    def expire(_signum, _frame):
+        expired[0] = True
+        raise _ActiveRequestExpired()
+
+    signal.signal(signal.SIGALRM, expire)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, remaining)
+        try:
+            yield
+        except _ActiveRequestExpired:
+            pass
+    finally:
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        finally:
+            signal.signal(signal.SIGALRM, old_handler)
+    if expired[0] or time.monotonic() >= deadline:
+        raise BridgeFailure('FIXTURE_LIFETIME_EXPIRED')
+
+
 class LoopbackEgressGuard:
     """Deny network/process effects except the one pre-bound loopback listener."""
-    def __init__(self, port):
+    def __init__(self, port, *, socket_type=None, resolver=None, adopt_existing_blocks=False):
         self.port = port
         self.denials = 0
         self.stack = ExitStack()
+        self.socket_type = socket_type or socket.socket
+        self.resolver = resolver or socket.getaddrinfo
+        self.adopt_existing_blocks = adopt_existing_blocks
+        self.active = False
+        self._socket_constructor = socket.socket if adopt_existing_blocks else None
+        self._dns_resolver = socket.getaddrinfo if adopt_existing_blocks else None
+        self._old_constructor_effect = getattr(self._socket_constructor, 'side_effect', None)
+        self._old_dns_effect = getattr(self._dns_resolver, 'side_effect', None)
 
     def _deny(self, *args, **kwargs):
         self.denials += 1
@@ -58,38 +108,69 @@ class LoopbackEgressGuard:
         return (type(address) is tuple and len(address) >= 2 and
                 address[0] == '127.0.0.1' and address[1] == self.port)
 
+    def _stream(self, sock):
+        return (getattr(sock, 'family', None) == socket.AF_INET and
+                getattr(sock, 'type', 0) & 0xF == socket.SOCK_STREAM)
+
+    def _local_stream_peer(self, sock):
+        if not self._stream(sock):
+            return False
+        try:
+            peer, local = sock.getpeername(), sock.getsockname()
+        except OSError:
+            return False
+        return ((self._local(peer)) or
+                (type(local) is tuple and len(local) >= 2 and local[0] == '127.0.0.1'
+                 and local[1] == self.port and type(peer) is tuple and peer[0] == '127.0.0.1'))
+
     def __enter__(self):
-        connect = socket.socket.connect
-        connect_ex = socket.socket.connect_ex
-        sendto = socket.socket.sendto
-        getaddrinfo = socket.getaddrinfo
+        connect = self.socket_type.connect
+        connect_ex = self.socket_type.connect_ex
+        send = self.socket_type.send
+        sendall = self.socket_type.sendall
+        sendmsg = getattr(self.socket_type, 'sendmsg', None)
+        getaddrinfo = self.resolver
 
         def guarded_connect(sock, address):
-            if not self._local(address):
+            if not self._stream(sock) or not self._local(address):
                 return self._deny(address)
             return connect(sock, address)
 
         def guarded_connect_ex(sock, address):
-            if not self._local(address):
+            if not self._stream(sock) or not self._local(address):
                 return self._deny(address)
             return connect_ex(sock, address)
 
-        def guarded_sendto(sock, data, *args):
-            address = args[-1] if len(args) > 1 else args[0] if args else None
-            if not self._local(address):
-                return self._deny(address)
-            return sendto(sock, data, *args)
+        def guarded_send(sock, data, *args):
+            if not self._local_stream_peer(sock):
+                return self._deny()
+            return send(sock, data, *args)
+
+        def guarded_sendall(sock, data, *args):
+            if not self._local_stream_peer(sock):
+                return self._deny()
+            return sendall(sock, data, *args)
+
+        def guarded_sendmsg(sock, *args, **kwargs):
+            if sendmsg is None or not self._local_stream_peer(sock):
+                return self._deny()
+            return sendmsg(sock, *args, **kwargs)
 
         def guarded_getaddrinfo(host, port=0, *args, **kwargs):
             if host != '127.0.0.1' or port != self.port:
                 return self._deny(host, port)
             return getaddrinfo(host, port, *args, **kwargs)
 
-        self.stack.enter_context(patch.object(socket.socket, 'connect', guarded_connect))
-        self.stack.enter_context(patch.object(socket.socket, 'connect_ex', guarded_connect_ex))
-        self.stack.enter_context(patch.object(socket.socket, 'sendto', guarded_sendto))
-        self.stack.enter_context(patch.object(socket.socket, 'bind', side_effect=self._deny))
-        self.stack.enter_context(patch('socket.getaddrinfo', guarded_getaddrinfo))
+        self.stack.enter_context(patch.object(self.socket_type, 'connect', guarded_connect))
+        self.stack.enter_context(patch.object(self.socket_type, 'connect_ex', guarded_connect_ex))
+        self.stack.enter_context(patch.object(self.socket_type, 'send', guarded_send))
+        self.stack.enter_context(patch.object(self.socket_type, 'sendall', guarded_sendall))
+        self.stack.enter_context(patch.object(self.socket_type, 'sendto', side_effect=self._deny))
+        if sendmsg is not None:
+            self.stack.enter_context(patch.object(self.socket_type, 'sendmsg', guarded_sendmsg))
+        self.stack.enter_context(patch.object(self.socket_type, 'bind', side_effect=self._deny))
+        if not self.adopt_existing_blocks:
+            self.stack.enter_context(patch('socket.getaddrinfo', guarded_getaddrinfo))
         self.stack.enter_context(patch('socket.gethostbyname', side_effect=self._deny))
         self.stack.enter_context(patch('subprocess.Popen', side_effect=self._deny))
         self.stack.enter_context(patch('os.system', side_effect=self._deny))
@@ -97,10 +178,22 @@ class LoopbackEgressGuard:
                      'execle', 'execlp', 'execvp', 'execvpe'):
             if hasattr(os, name):
                 self.stack.enter_context(patch('os.' + name, side_effect=self._deny))
+        if self.adopt_existing_blocks:
+            # Keep the original test bans installed; only their implementations
+            # change, after socket methods, DNS and process guards are active.
+            self._socket_constructor.side_effect = lambda *a, **kw: self.socket_type(*a, **kw)
+            self._dns_resolver.side_effect = guarded_getaddrinfo
+        self.active = True
         return self
 
     def __exit__(self, *exc):
-        return self.stack.__exit__(*exc)
+        try:
+            if self.adopt_existing_blocks:
+                self._socket_constructor.side_effect = self._old_constructor_effect
+                self._dns_resolver.side_effect = self._old_dns_effect
+            return self.stack.__exit__(*exc)
+        finally:
+            self.active = False
 
 
 class ForegroundCardBridge:
@@ -113,15 +206,21 @@ class ForegroundCardBridge:
         self.stopped = False
         self.stop_failures = []
 
-    def start(self):
+    def start(self, deadline):
         # The request loop stays on the test caller: SQLite, recovery and
         # authority contexts remain the exact fixture objects across handlers.
-        self.server = self.server_factory(self.boundary, self.application)
+        with _absolute_deadline(deadline - BRIDGE_CLEANUP_MARGIN_SECONDS):
+            self.server = self.server_factory(self.boundary, self.application)
         self.server_database = connections['default']
         return self
 
-    def serve_one(self):
-        self.server.handle_request()
+    def serve_one(self, deadline):
+        try:
+            with _absolute_deadline(deadline - BRIDGE_CLEANUP_MARGIN_SECONDS):
+                self.server.handle_request()
+        except BaseException:
+            self.stop()
+            raise
 
     def stop(self):
         if self.stopped:
@@ -147,12 +246,13 @@ class ForegroundCardBridge:
             output_stream.write('Type STOP and press Enter to close this synthetic preview. Ctrl-C also closes it.\n')
             output_stream.flush()
             while True:
-                if not self.boundary.active or time.monotonic() >= deadline:
+                if (not self.boundary.active or time.monotonic() >=
+                        deadline - BRIDGE_CLEANUP_MARGIN_SECONDS):
                     raise BridgeFailure('FIXTURE_LIFETIME_EXPIRED')
                 readable, _writable, _exceptional = select_fn(
                     [input_stream, self.server.socket], [], [], 0.2)
                 if self.server.socket in readable:
-                    self.serve_one()
+                    self.serve_one(deadline)
                 if input_stream not in readable:
                     continue
                 command = input_stream.readline()
@@ -200,11 +300,19 @@ class CardBridgeBoundaryTests(SimpleTestCase):
             with self.assertRaises(BridgeFailure):
                 with socket.socket() as external:
                     external.connect(('192.0.2.1', 443))
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagram:
+                with self.assertRaises(BridgeFailure):
+                    datagram.connect(('127.0.0.1', BRIDGE_PORT))
+                with self.assertRaises(BridgeFailure):
+                    datagram.sendto(b'forbidden', ('127.0.0.1', BRIDGE_PORT))
+                if hasattr(datagram, 'sendmsg'):
+                    with self.assertRaises(BridgeFailure):
+                        datagram.sendmsg([b'forbidden'], [], 0, ('127.0.0.1', BRIDGE_PORT))
             with self.assertRaises(BridgeFailure):
                 socket.getaddrinfo('example.invalid', 443)
             with self.assertRaises(BridgeFailure):
                 subprocess.Popen(['true'])
-        self.assertEqual(guard.denials, 3)
+        self.assertEqual(guard.denials, 6 if hasattr(socket.socket, 'sendmsg') else 5)
 
     def test_partial_server_start_closes_transferred_socket_and_keeps_fixture_lock(self):
         from wsgiref.simple_server import WSGIServer
@@ -247,7 +355,7 @@ class CardBridgeBoundaryTests(SimpleTestCase):
             bridge = ForegroundCardBridge(boundary, connections['default'], lambda _env, _start: None,
                 server_factory=lambda *_args: server)
             try:
-                bridge.start()
+                bridge.start(time.monotonic() + 5)
                 def interrupt(*_args): raise KeyboardInterrupt()
                 with self.assertRaises(KeyboardInterrupt):
                     bridge.wait_for_stop(None, output_stream,
@@ -274,7 +382,7 @@ def _browser_http(opener, origin, path, *, method='GET', fields=None):
         return response.code, response.geturl(), response.read().decode('utf-8', 'strict')
 
 
-def _browser_http_via_bridge(bridge, opener, origin, path, *, method='GET', fields=None):
+def _browser_http_via_bridge(bridge, opener, origin, path, *, deadline, method='GET', fields=None):
     result = {}
     def request():
         try:
@@ -284,15 +392,35 @@ def _browser_http_via_bridge(bridge, opener, origin, path, *, method='GET', fiel
     # The client waits off-thread; the application handler stays on the fixture thread.
     client = threading.Thread(target=request, name='card61-u3-loopback-client', daemon=False)
     client.start()
-    while client.is_alive():
-        bridge.serve_one()
-        client.join(timeout=0)
+    try:
+        while client.is_alive():
+            bridge.serve_one(deadline)
+            client.join(timeout=0)
+    except BaseException:
+        client.join(timeout=8)
+        raise
     if 'error' in result:
         raise result['error']
     return result['value']
 
+
+def _candidate_source_pins():
+    repository = Path(__file__).resolve().parents[3]
+    paths = (Path(__file__).resolve(), Path(__file__).with_name('card_slot_walkthrough_fixture.py'))
+    return {path.relative_to(repository).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in paths}
+
 class CardSlotWalkthroughFixtureTests(NativeFeedbackCase):
     def setUp(self):
+        self._verify_active_expiry_cleanup = (
+            self._testMethodName == 'test_foreground_expiry_interrupts_active_handler_and_cleans_resources')
+        if self._verify_active_expiry_cleanup:
+            # This runs after the inherited root/database cleanup callbacks.
+            self.addCleanup(self._assert_active_expiry_cleanup)
+        # Capture the actual socket primitives before ConnectionCase installs
+        # its source-network denial patches; the guard adopts those patches.
+        self._bridge_socket_type = socket.socket
+        self._bridge_resolver = socket.getaddrinfo
         if self._testMethodName == 'test_foreground_normal_app_bridge':
             if (sys.argv.count(BRIDGE_METHOD) != 1 or not sys.stdin.isatty()
                     or not sys.stdout.isatty()):
@@ -303,9 +431,17 @@ class CardSlotWalkthroughFixtureTests(NativeFeedbackCase):
                 raise SkipTest('Synthetic foreground binding was not supplied.')
             self._prepare_foreground_invocation()
         super().setUp()
+        if self._verify_active_expiry_cleanup:
+            self._expiry_database = connections['default']
         if self._testMethodName != 'test_foreground_normal_app_bridge':
             self.consent(self.profile_ref)
         self.probe_calls_at_setup = self.fake.calls
+
+    def _assert_active_expiry_cleanup(self):
+        if hasattr(self, '_expiry_database'):
+            self.assertIsNone(self._expiry_database.connection)
+            self.assertFalse(self.boundary.active)
+            self.assertLess(self.boundary._socket.fileno(), 0)
 
     def _prepare_foreground_invocation(self):
         self._resource_directory = tempfile.TemporaryDirectory(prefix='cc-card61-u3-')
@@ -326,12 +462,6 @@ class CardSlotWalkthroughFixtureTests(NativeFeedbackCase):
             str(uuid.uuid4()), action))
 
     def test_foreground_normal_app_bridge(self):
-        # The base fixture blocks source sockets. Replace that constructor block
-        # only inside the stricter allow-one-loopback guard below.
-        self.network_dns.stop()
-        self.addCleanup(self.network_dns.start)
-        self.network_connect.stop()
-        self.addCleanup(self.network_connect.start)
         records = [json.loads(line) for line in Path(self._resource_log).read_text().splitlines()]
         bound = next(row for row in records if row.get('category') == 'bound_socket'
                      and row.get('phase') == 'acquired')
@@ -339,24 +469,27 @@ class CardSlotWalkthroughFixtureTests(NativeFeedbackCase):
         if deadline <= time.monotonic():
             self.fail('The existing measured fixture lifetime expired before readiness.')
 
-        from django.core.wsgi import get_wsgi_application
-        application = get_wsgi_application()
         bridge_port = urlsplit(self.boundary.origin).port
-        guard = LoopbackEgressGuard(bridge_port)
-        bridge = ForegroundCardBridge(self.boundary, connections['default'], application)
+        guard = LoopbackEgressGuard(bridge_port, socket_type=self._bridge_socket_type,
+            resolver=self._bridge_resolver, adopt_existing_blocks=True)
+        bridge = None
         try:
             with guard:
-                bridge.start()
+                self.assertTrue(guard.active)
+                from django.core.wsgi import get_wsgi_application
+                application = get_wsgi_application()
+                bridge = ForegroundCardBridge(self.boundary, connections['default'], application)
+                bridge.start(deadline)
                 cookies = http.cookiejar.CookieJar()
                 opener = build_opener(ProxyHandler({}), HTTPCookieProcessor(cookies))
                 status, _url, setup_page = _browser_http_via_bridge(bridge, opener,
-                    self.boundary.origin, '/setup')
+                    self.boundary.origin, '/setup', deadline=deadline)
                 self.assertEqual(status, 200)
                 parser = _CSRFToken()
                 parser.feed(setup_page)
                 self.assertTrue(parser.value)
                 status, _url, _login_page = _browser_http_via_bridge(bridge, opener, self.boundary.origin,
-                    '/setup/form/login', method='POST',
+                    '/setup/form/login', deadline=deadline, method='POST',
                     fields={'csrfmiddlewaretoken': parser.value,
                             'passphrase': authority_fixture.PASSWORD})
                 self.assertEqual(status, 200)
@@ -375,7 +508,7 @@ class CardSlotWalkthroughFixtureTests(NativeFeedbackCase):
                 cabinet_path = '/cabinet?profile_ref=' + self.profile_ref
                 try:
                     status, cabinet_url, cabinet_page = _browser_http_via_bridge(bridge, opener,
-                        self.boundary.origin, cabinet_path)
+                        self.boundary.origin, cabinet_path, deadline=deadline)
                 except TimeoutError:
                     self.fail('Normal cabinet handler exceeded the two-second local request bound.')
                 if status != 200:
@@ -392,7 +525,7 @@ class CardSlotWalkthroughFixtureTests(NativeFeedbackCase):
                 fields = self.fields_for(publication, key, 'like')
                 fields['csrfmiddlewaretoken'] = card_csrf.value
                 status, action_url, action_page = _browser_http_via_bridge(bridge, opener, self.boundary.origin,
-                    '/cabinet/actions/', method='POST', fields=fields)
+                    '/cabinet/actions/', deadline=deadline, method='POST', fields=fields)
                 self.assertEqual(status, 200)
                 self.assertEqual(parse_qs(urlsplit(action_url).query)['action_receipt'],
                                  [fields['command_id']])
@@ -405,15 +538,23 @@ class CardSlotWalkthroughFixtureTests(NativeFeedbackCase):
                 self.assertEqual(self.fake.calls, self.probe_calls_at_setup)
                 remaining = max(0, int(deadline - time.monotonic()))
                 self.assertGreater(remaining, 0)
+                candidate_source_pins = _candidate_source_pins()
                 ready = {'schema': 'card61-u3.foreground-ready.v1', 'mode': 'synthetic-test-only',
-                    'product_revision': '98928b3ed4fe84f46c7b16026718bd9133987510',
+                    'fixture_base_revision_historical': FIXTURE_BASE_REVISION,
+                    'tested_candidate_source_sha256': candidate_source_pins,
+                    'fixture_helper_provenance': {'tested_helper_sha256': candidate_source_pins[
+                        'backend/shelf/tests/card_slot_walkthrough_fixture.py'],
+                        'stage1_review_v3_helper_sha256': STAGE1_REVIEW_V3_HELPER_SHA256,
+                        'attribution': 'The tested helper pin is the documented current 3a9f... byte sequence; Review v3 pins different bytes with two rationale-comment lines.'},
                     'origin': self.boundary.origin, 'root_path': str(self.boundary.root),
                     'root_identity': self.boundary.root_identity, 'server_pid': os.getpid(),
                     'serving_thread': threading.current_thread().name, 'port': bridge_port,
                     'shared_disposable_state': True, 'login_template_verified': True,
                     'card_template_verified': True, 'normal_card_handler_verified': True,
                     'fake_adapter_calls_during_serving': self.fake.calls - self.probe_calls_at_setup,
+                    'wsgi_startup_inside_tcp_guard': guard.active,
                     'max_remaining_seconds': remaining,
+                    'expiry_cleanup_margin_seconds': BRIDGE_CLEANUP_MARGIN_SECONDS,
                     'stop_contract': 'Type STOP and press Enter, or Ctrl-C; both unwind owned server resources.'}
                 print('CARD61_U3_FOREGROUND_READY ' + json.dumps(ready, sort_keys=True), flush=True)
                 self.assertEqual(bridge.wait_for_stop(sys.stdin, sys.stdout, deadline=deadline), 'STOPPED')
@@ -424,7 +565,50 @@ class CardSlotWalkthroughFixtureTests(NativeFeedbackCase):
                     'root_lock_owner': 'fixture-teardown', 'egress_denials': guard.denials,
                     'cleanup_failures': bridge.stop_failures}, sort_keys=True), flush=True)
         finally:
+            if bridge is not None:
+                bridge.stop()
+
+    def test_foreground_expiry_interrupts_active_handler_and_cleans_resources(self):
+        class StalledServer:
+            def __init__(self, boundary):
+                self.socket = boundary._socket
+                self.error_stream = tempfile.TemporaryFile()
+                self.entered = self.closed = False
+            def handle_request(self):
+                self.entered = True
+                while True:
+                    time.sleep(0.01)
+            def server_close(self):
+                self.closed = True
+                self.socket.close()
+
+        server = StalledServer(self.boundary)
+        database = connections['default']
+        bridge = ForegroundCardBridge(self.boundary, database, lambda _env, _start: None,
+            server_factory=lambda *_args: server)
+        root = self.boundary.root
+        try:
+            deadline = time.monotonic() + 0.2
+            bridge.start(deadline)
+            with self.assertRaisesRegex(BridgeFailure, 'FIXTURE_LIFETIME_EXPIRED'):
+                bridge.serve_one(deadline)
+            self.assertTrue(server.entered)
+            self.assertTrue(server.closed)
+            self.assertTrue(server.error_stream.closed)
+            self.assertLess(self.boundary._socket.fileno(), 0)
+            self.assertTrue(self.boundary.active)  # Root lock remains fixture-owned.
+            self.boundary.close()
+            lock_fd = os.open(root / '.portable-lock', os.O_RDWR)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(lock_fd)
+        finally:
             bridge.stop()
+            if self.boundary.active:
+                self.boundary.close()
+            if database.connection is not None:
+                database.close()
 
     def test_fixture_refuses_nonfresh_profile_without_changing_existing_publication(self):
         first = publish_walkthrough(self)
