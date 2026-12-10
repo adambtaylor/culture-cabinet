@@ -206,6 +206,11 @@ class ForegroundCardBridge:
         self.stopped = False
         self.stop_failures = []
 
+    @staticmethod
+    def create_application(factory, deadline):
+        with _absolute_deadline(deadline - BRIDGE_CLEANUP_MARGIN_SECONDS):
+            return factory()
+
     def start(self, deadline):
         # The request loop stays on the test caller: SQLite, recovery and
         # authority contexts remain the exact fixture objects across handlers.
@@ -246,11 +251,14 @@ class ForegroundCardBridge:
             output_stream.write('Type STOP and press Enter to close this synthetic preview. Ctrl-C also closes it.\n')
             output_stream.flush()
             while True:
-                if (not self.boundary.active or time.monotonic() >=
-                        deadline - BRIDGE_CLEANUP_MARGIN_SECONDS):
+                cleanup_deadline = deadline - BRIDGE_CLEANUP_MARGIN_SECONDS
+                remaining = cleanup_deadline - time.monotonic()
+                if not self.boundary.active or remaining <= 0:
                     raise BridgeFailure('FIXTURE_LIFETIME_EXPIRED')
                 readable, _writable, _exceptional = select_fn(
-                    [input_stream, self.server.socket], [], [], 0.2)
+                    [input_stream, self.server.socket], [], [], min(0.2, remaining))
+                if time.monotonic() >= cleanup_deadline:
+                    raise BridgeFailure('FIXTURE_LIFETIME_EXPIRED')
                 if self.server.socket in readable:
                     self.serve_one(deadline)
                 if input_stream not in readable:
@@ -412,8 +420,11 @@ def _candidate_source_pins():
 
 class CardSlotWalkthroughFixtureTests(NativeFeedbackCase):
     def setUp(self):
-        self._verify_active_expiry_cleanup = (
-            self._testMethodName == 'test_foreground_expiry_interrupts_active_handler_and_cleans_resources')
+        self._verify_active_expiry_cleanup = self._testMethodName in {
+            'test_foreground_expiry_interrupts_active_handler_and_cleans_resources',
+            'test_foreground_expiry_interrupts_stalled_wsgi_application_construction',
+            'test_idle_wait_stops_at_cleanup_margin_and_closes_server',
+        }
         if self._verify_active_expiry_cleanup:
             # This runs after the inherited root/database cleanup callbacks.
             self.addCleanup(self._assert_active_expiry_cleanup)
@@ -477,7 +488,7 @@ class CardSlotWalkthroughFixtureTests(NativeFeedbackCase):
             with guard:
                 self.assertTrue(guard.active)
                 from django.core.wsgi import get_wsgi_application
-                application = get_wsgi_application()
+                application = ForegroundCardBridge.create_application(get_wsgi_application, deadline)
                 bridge = ForegroundCardBridge(self.boundary, connections['default'], application)
                 bridge.start(deadline)
                 cookies = http.cookiejar.CookieJar()
@@ -609,6 +620,70 @@ class CardSlotWalkthroughFixtureTests(NativeFeedbackCase):
                 self.boundary.close()
             if database.connection is not None:
                 database.close()
+
+    def test_foreground_expiry_interrupts_stalled_wsgi_application_construction(self):
+        started = time.monotonic()
+        deadline = started + 0.2
+
+        def stalled_application():
+            while True:
+                time.sleep(0.01)
+
+        with self.assertRaisesRegex(BridgeFailure, 'FIXTURE_LIFETIME_EXPIRED'):
+            ForegroundCardBridge.create_application(stalled_application, deadline)
+        self.assertLess(time.monotonic() - started, 0.5)
+        # The app was never started; its bound fixture remains owned until normal teardown.
+        self.assertTrue(self.boundary.active)
+        self.assertGreaterEqual(self.boundary._socket.fileno(), 0)
+
+    def test_idle_wait_stops_at_cleanup_margin_and_closes_server(self):
+        class OwnedSocket:
+            def __init__(self):
+                self.closed = False
+            def close(self):
+                self.closed = True
+
+        class IdleServer:
+            def __init__(self):
+                self.socket = OwnedSocket()
+                self.error_stream = tempfile.TemporaryFile()
+                self.closed = False
+            def server_close(self):
+                self.closed = True
+                self.socket.close()
+
+        server = IdleServer()
+        bridge = ForegroundCardBridge(self.boundary, connections['default'], lambda _env, _start: None,
+            server_factory=lambda *_args: server)
+        output = tempfile.TemporaryFile(mode='w+')
+        observed_timeouts = []
+        try:
+            bridge.start(time.monotonic() + 2)
+            deadline = time.monotonic() + 0.2
+            cleanup_deadline = deadline - BRIDGE_CLEANUP_MARGIN_SECONDS
+
+            def idle_select(_readers, _writers, _errors, timeout):
+                remaining = cleanup_deadline - time.monotonic()
+                self.assertGreater(timeout, 0)
+                self.assertLessEqual(timeout, remaining + 0.01)
+                observed_timeouts.append(timeout)
+                time.sleep(timeout)
+                return [], [], []
+
+            with self.assertRaisesRegex(BridgeFailure, 'FIXTURE_LIFETIME_EXPIRED'):
+                bridge.wait_for_stop(None, output, deadline=deadline, select_fn=idle_select)
+            self.assertEqual(len(observed_timeouts), 1)
+            self.assertLessEqual(observed_timeouts[0], 0.2 - BRIDGE_CLEANUP_MARGIN_SECONDS)
+            self.assertLess(time.monotonic(), deadline + 0.03)
+            self.assertTrue(server.closed)
+            self.assertTrue(server.socket.closed)
+            self.assertTrue(server.error_stream.closed)
+            self.assertTrue(self.boundary.active)
+            self.assertGreaterEqual(self.boundary._socket.fileno(), 0)
+            self.assertEqual(bridge.stop_failures, [])
+        finally:
+            output.close()
+            bridge.stop()
 
     def test_fixture_refuses_nonfresh_profile_without_changing_existing_publication(self):
         first = publish_walkthrough(self)
