@@ -520,10 +520,13 @@ def _store_durable(request, state):
     request.session.set_expiry(max(1, int(state['expires_at'] - time.time())))
 
 
-def _export_history_response(request, profile):
+def _export_history_response(request, profile, state):
     import json
-    body = json.dumps(durable.export_history(request.user, profile.pk), ensure_ascii=True)
     _profile(request, profile.pk, 'select')
+    # A replay lookup may cross the session deadline; recheck before reading history.
+    if state['expires_at'] <= time.time():
+        raise intake.IntakeError(409)
+    body = json.dumps(durable.export_history(request.user, profile.pk), ensure_ascii=True)
     if len(body) > 2 * 1024 * 1024:
         return HttpResponse('History exceeds the bounded export size.\n', status=413)
     response = HttpResponse(body, content_type='application/json')
@@ -564,7 +567,7 @@ def _durable_action(request, profile, state, data):
     if operation != 'resume' and data.get('run_id') and str(data['run_id']) != state.get('run_id'):
         raise intake.IntakeError(409)
     if operation == 'export':
-        return _export_history_response(request, profile)
+        return _export_history_response(request, profile, state)
     if operation == 'resume':
         if not data.get('run_id'):
             raise intake.IntakeError()

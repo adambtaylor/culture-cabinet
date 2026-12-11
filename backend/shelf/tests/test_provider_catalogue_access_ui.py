@@ -217,3 +217,24 @@ class ProviderCatalogueAccessUITests(TestCase):
             {'profile_id': str(profile.pk)}).status_code, 302)
         self.assertEqual(self.client.session['selected_profile_id'], profile.pk)
         self.assertEqual(durable_intake.IntakeRun.objects.count(), 0)
+
+    def test_export_expiry_during_receipt_read_returns_conflict_before_serializing(self):
+        profile = self.personal()
+        run, state, _key = self.personal_run(profile)
+        grant = Grant.objects.get(user=self.actor, profile=profile)
+        grant.can_export = True
+        grant.save(update_fields=['can_export'])
+        data = {'action': 'export', 'revision': state['revision'], 'nonce': state['nonce'],
+                'run_id': str(run.pk)}
+
+        def expire_during_receipt_read(*_args):
+            state['expires_at'] = 0
+            return None
+
+        with patch('shelf.provider_views._state', return_value=state), \
+                patch('shelf.durable_intake.replay', side_effect=expire_during_receipt_read), \
+                patch('shelf.durable_intake.export_history') as serialize_history:
+            response = self.client.post(reverse('provider_action', args=[profile.pk]), data)
+
+        self.assertEqual(response.status_code, 409)
+        serialize_history.assert_not_called()
