@@ -414,10 +414,23 @@ class DurableUpgradeViewsTests(TestCase):
         with patch.object(p, '_request', side_effect=AssertionError('no fetch on upgrade')):
             response = self.client.get('/profiles/1/')
         self.assertEqual(response.context['choice_counts']['not_for_me'], 1)
+        self.assertEqual(IntakeRun.objects.count(), 0)
+        self.assertNotIn('run_id', self.client.session[intake.SESSION_KEY])
+
+        destination = Profile.objects.create(kind='personal', owner=self.actor,
+            active=True, label='Explicit destination')
+        Grant.objects.create(user=self.actor, profile=destination, can_view=True,
+            can_select=True, can_mutate=True)
+        with patch.object(p, '_request', side_effect=AssertionError('no fetch during explicit import')):
+            self.assertEqual(self.client.post('/profiles/select/',
+                {'profile_id': destination.pk}).status_code, 302)
         run = IntakeRun.objects.get()
         self.assertIsNone(run.history[0]['responded_at'])
-        self.assertEqual(self.client.session[SELECTION_KEY], 1)
-        self.assertEqual(self.client.session[intake.SESSION_KEY]['choices'], {key: 'not_for_me'})
+        self.assertEqual((run.profile_id, run.history[0]['card']['key'],
+                          run.history[0]['choice']), (1, key, 'not_for_me'))
+        self.assertEqual(self.client.session[SELECTION_KEY], destination.pk)
+        self.assertNotIn(intake.SESSION_KEY, self.client.session)
+        self.assertEqual(self.client.post('/profiles/select/', {'profile_id': '1'}).status_code, 302)
         self.assertEqual(self.client.get('/profiles/1/').context['run_id'], str(run.pk))
         self.assertEqual(IntakeRun.objects.count(), 1)
 

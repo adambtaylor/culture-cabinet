@@ -21,7 +21,7 @@ from django.utils.dateparse import parse_datetime
 from shelf import intake
 from shelf.feedback_scale import clean_note
 from shelf.authority import SELECTION_KEY
-from shelf.models import IntakeRun
+from shelf.models import IntakeRun, Profile
 
 MAX_HISTORY = 2000
 MAX_RECEIPTS = 4000
@@ -37,6 +37,39 @@ def authority(actor, profile_id):
         raise Http404
 
 
+def has_mutation_authority(actor, profile_id):
+    """Personal durable writes need both selection and the current mutate grant."""
+    authority(actor, profile_id)
+    kind = Profile.objects.filter(pk=profile_id).values_list('kind', flat=True).first()
+    if kind == Profile.Kind.PERSONAL:
+        from shelf.provider_views import _profiles
+        return _profiles(actor, 'mutate').filter(pk=profile_id).exists()
+    return True
+
+
+def mutation_authority(actor, profile_id):
+    if not has_mutation_authority(actor, profile_id):
+        raise Http404
+
+
+def export_authority(actor, profile_id):
+    """Personal history export is separate from viewing or selecting that profile."""
+    authority(actor, profile_id)
+    kind = Profile.objects.filter(pk=profile_id).values_list('kind', flat=True).first()
+    if kind == Profile.Kind.PERSONAL:
+        from shelf.provider_views import _profiles
+        if not _profiles(actor, 'export').filter(pk=profile_id).exists():
+            raise Http404
+
+
+def export_authorized(actor, profile_id):
+    try:
+        export_authority(actor, profile_id)
+    except Http404:
+        return False
+    return True
+
+
 def owned(actor, profile_id, run_id):
     authority(actor, profile_id)
     try:
@@ -47,9 +80,9 @@ def owned(actor, profile_id, run_id):
 
 def new_run(actor, profile_id, *, revision=0, nonce=None):
     with transaction.atomic():
-        authority(actor, profile_id)
+        mutation_authority(actor, profile_id)
         run = IntakeRun.objects.create(actor=actor, profile_id=profile_id, revision=revision, nonce=nonce or secrets.token_urlsafe(24))
-        authority(actor, profile_id)
+        mutation_authority(actor, profile_id)
         return run
 
 
@@ -150,6 +183,9 @@ def _commit(*, actor, profile_id, run_id, revision, nonce, payload, state):
             raise intake.IntakeError() from None
     with transaction.atomic():
         run = owned(actor, profile_id, run_id)
+        mutation_authority(actor, profile_id)
+        if payload.get('action') == 'export':
+            export_authority(actor, profile_id)
         prior = receipt(run, nonce, payload)
         if prior:
             return run, prior
@@ -201,11 +237,15 @@ def _commit(*, actor, profile_id, run_id, revision, nonce, payload, state):
         values = dict(revision=revision+1, nonce=secrets.token_urlsafe(24), history=history, receipts=receipts)
         if operation in ('reset', 'new_run'):
             values['archived_at'] = timezone.now()
-        authority(actor, profile_id)
+        mutation_authority(actor, profile_id)
+        if operation == 'export':
+            export_authority(actor, profile_id)
         updated = IntakeRun.objects.filter(pk=run.pk, revision=revision, nonce=nonce, archived_at__isnull=True).update(**values)
         if not updated:
             raise intake.IntakeError(409)
-        authority(actor, profile_id)
+        mutation_authority(actor, profile_id)
+        if operation == 'export':
+            export_authority(actor, profile_id)
         run.refresh_from_db()
         return run, result
 
@@ -216,7 +256,7 @@ def import_state(*, actor, profile_id, state, session_key):
     Caller supplies a framework-authenticated actor, never a posted actor ID.
     Each session becomes a separate run. Original response times are unknown.
     """
-    authority(actor, profile_id)
+    mutation_authority(actor, profile_id)
     if (type(state) is not dict or type(state.get('actor_id')) is not int
             or type(state.get('profile_id')) is not int
             or state.get('actor_id') != actor.pk or state.get('profile_id') != profile_id
@@ -245,12 +285,12 @@ def import_state(*, actor, profile_id, state, session_key):
         return None
     token = hashlib.sha256(('intake-session-v1:' + session_key).encode()).hexdigest()
     with transaction.atomic():
-        authority(actor, profile_id)
+        mutation_authority(actor, profile_id)
         run, _ = IntakeRun.objects.get_or_create(imported_session=token,
             defaults={'actor': actor, 'profile_id': profile_id, 'nonce': secrets.token_urlsafe(24), 'history': history})
         if run.actor_id != actor.pk or run.profile_id != profile_id:
             raise Http404
-        authority(actor, profile_id)
+        mutation_authority(actor, profile_id)
         return run
 
 
@@ -281,7 +321,7 @@ def preserve_sessions():
 
 
 def export_history(actor, profile_id):
-    authority(actor, profile_id)
+    export_authority(actor, profile_id)
     output = {'schema': 'human-intake-v1', 'runs': []}
     size = 128
     # Bound the aggregate before accumulating it; each individual run already
@@ -295,7 +335,7 @@ def export_history(actor, profile_id):
         if size > 2 * 1024 * 1024:
             raise intake.IntakeError(413)
         output['runs'].append(row)
-    authority(actor, profile_id)
+    export_authority(actor, profile_id)
     return output
 
 
@@ -308,13 +348,15 @@ def replay(actor, profile_id, nonce, payload):
     return None
 
 
-def upgrade(actor, profile_id, state, session_key, *, create=False):
-    """Attach an owned run; never merge separate session histories."""
+def upgrade(actor, profile_id, state, session_key, *, create=False, import_choices=True):
+    """Attach an owned run; import prototype choices only for explicit actions."""
     if not available():
         return state
     if state.get('run_id'):
         return hydrate(owned(actor, profile_id, state['run_id']), state)
     if state.get('choices'):
+        if not import_choices:
+            return state
         run = import_state(actor=actor, profile_id=profile_id, state=state, session_key=session_key)
         return hydrate(run, state) if run else state
     if state.get('candidates'):
