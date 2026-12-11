@@ -246,6 +246,7 @@ def _state(request, profile):
 def _page_context(request, profile, state, **kwargs):
     context = _context(profile, state, **kwargs)
     context['acquisition_authorized'] = _legacy_acquisition(request.user, profile.pk)
+    context['export_authorized'] = durable.export_authorized(request.user, profile.pk)
     from shelf import pick_enhancement
     from shelf.acquisition_contract import Blocked
     from shelf.discovery_state import Conflict
@@ -399,6 +400,10 @@ def action(request, profile_id):
     queue = data.get('queue') or 'all'
     if operation in ('start', 'search', 'browse', 'neighbors', 'refresh') and not _legacy_acquisition(request.user, profile.pk):
         raise Http404
+    if operation == 'export' and durable.available():
+        # Refuse before loading or upgrading session state, so a denied export
+        # cannot create durable history, consume a receipt, or advance revision.
+        durable.export_authority(request.user, profile.pk)
     state = _state(request, profile)
     if _partial(request) and operation not in ('choose', 'correct'):
         raise intake.IntakeError()
@@ -517,6 +522,10 @@ def _durable_action(request, profile, state, data):
     if not durable.available():
         return HttpResponse('Durable intake requires explicit operator preparation.\n', status=503)
     _profile(request, profile.pk, 'select')
+    if data['action'] == 'export':
+        # Recheck before receipt replay and session updates; the service checks
+        # again immediately before returning private history.
+        durable.export_authority(request.user, profile.pk)
     payload = _payload(data)
     prior = durable.replay(request.user, profile.pk, data['nonce'], payload)
     queue = data.get('queue') or 'all'
@@ -603,6 +612,15 @@ def _durable_action(request, profile, state, data):
     _profile(request, profile.pk, 'select')
     if state['expires_at'] <= time.time():
         raise intake.IntakeError(409)
+    if operation == 'export':
+        import json
+        body = json.dumps(durable.export_history(request.user, profile.pk), ensure_ascii=True)
+        _profile(request, profile.pk, 'select')
+        if len(body) > 2 * 1024 * 1024:
+            return HttpResponse('History exceeds the bounded export size.\n', status=413)
+        response = HttpResponse(body, content_type='application/json')
+        response['Content-Disposition'] = 'attachment; filename="human-intake.json"'
+        return response
     before = deepcopy(state)
     run, result = durable.commit(actor=request.user, profile_id=profile.pk, run_id=state['run_id'],
         revision=data['revision'], nonce=data['nonce'], payload=payload, state=state)
@@ -621,15 +639,6 @@ def _durable_action(request, profile, state, data):
     _store_durable(request, state)
     if _partial(request):
         return _card_response(request, profile, state, data, replacement)
-    if operation == 'export':
-        import json
-        body = json.dumps(durable.export_history(request.user, profile.pk), ensure_ascii=True)
-        _profile(request, profile.pk, 'select')
-        if len(body) > 2 * 1024 * 1024:
-            return HttpResponse('History exceeds the bounded export size.\n', status=413)
-        response = HttpResponse(body, content_type='application/json')
-        response['Content-Disposition'] = 'attachment; filename="human-intake.json"'
-        return response
     if error_status:
         request.session.save()
         return render(request, 'cabinet/provider_catalogue.html', _page_context(request, profile, state,
