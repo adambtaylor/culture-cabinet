@@ -1,4 +1,5 @@
 """Rendered provider controls follow current household acquisition authority."""
+import json
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
@@ -39,6 +40,18 @@ class ProviderCatalogueAccessUITests(TestCase):
         session[intake.SESSION_KEY] = state
         session.save()
         return run, state, key
+
+    def personal_legacy_state(self, profile):
+        state = intake.new_state(self.actor.pk, profile.pk)
+        intake.merge(state, fiction_cards())
+        intake.select_round_v2(state)
+        key = state['current'][0]
+        state['choices'] = {key: 'interested'}
+        intake.select_round_v2(state)
+        session = self.client.session
+        session[intake.SESSION_KEY] = state
+        session.save()
+        return state
 
     def test_fresh_personal_catalogue_hides_acquisition_and_owner_keeps_controls(self):
         owner_page = self.client.get('/profiles/1/')
@@ -138,3 +151,69 @@ class ProviderCatalogueAccessUITests(TestCase):
         self.assertEqual(response['Content-Type'], 'application/json')
         run.refresh_from_db()
         self.assertEqual((run.revision, run.nonce, run.history, run.receipts), before)
+
+    def test_malformed_denied_export_stops_before_state_load_on_both_post_routes(self):
+        profile = self.personal()
+        state = self.personal_legacy_state(profile)
+        self.assertEqual(durable_intake.IntakeRun.objects.count(), 0)
+        routes = (reverse('provider_action', args=[profile.pk]),
+                  reverse('durable_intake_action', args=[profile.pk]))
+        for route in routes:
+            with self.subTest(route=route), \
+                    patch('shelf.provider_views._state', side_effect=AssertionError('loaded export state')), \
+                    patch('shelf.durable_intake.IntakeRun.objects.filter',
+                          side_effect=AssertionError('queried export history')) as history_query, \
+                    patch('shelf.durable_intake.import_state',
+                          side_effect=AssertionError('imported legacy choices')) as import_state, \
+                    patch('shelf.durable_intake.export_history',
+                          side_effect=AssertionError('serialized denied export')) as export_history:
+                response = self.client.post(route, {'action': 'export', 'revision': 'invalid',
+                    'nonce': state['nonce']})
+                self.assertEqual(response.status_code, 404)
+                history_query.assert_not_called()
+                import_state.assert_not_called()
+                export_history.assert_not_called()
+        self.assertEqual(durable_intake.IntakeRun.objects.count(), 0)
+        current = self.client.session[intake.SESSION_KEY]
+        self.assertNotIn('run_id', current)
+        self.assertEqual(current['choices'], state['choices'])
+
+    def test_pre_durable_choices_stay_read_only_for_view_and_export_with_or_without_mutate(self):
+        profile = self.personal()
+        state = self.personal_legacy_state(profile)
+        grant = Grant.objects.get(user=self.actor, profile=profile)
+        grant.can_export = True
+        grant.save(update_fields=['can_export'])
+        self.assertEqual(durable_intake.IntakeRun.objects.count(), 0)
+
+        page = self.client.get(f'/profiles/{profile.pk}/')
+        self.assertEqual(page.status_code, 200)
+        self.assertEqual(page.context['choice_counts']['interested'], 1)
+        self.assertContains(page, 'Export human history (JSON)')
+        self.assertEqual(durable_intake.IntakeRun.objects.count(), 0)
+        state = self.client.session[intake.SESSION_KEY]
+        self.assertNotIn('run_id', state)
+        export = {'action': 'export', 'revision': state['revision'], 'nonce': state['nonce']}
+        response = self.client.post(reverse('provider_action', args=[profile.pk]), export)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(json.loads(response.content)['runs'], [])
+        self.assertEqual(durable_intake.IntakeRun.objects.count(), 0)
+
+        grant.can_mutate = False
+        grant.save(update_fields=['can_mutate'])
+        page = self.client.get(f'/profiles/{profile.pk}/')
+        self.assertEqual(page.status_code, 200)
+        self.assertEqual(page.context['choice_counts']['interested'], 1)
+        self.assertContains(page, 'Export human history (JSON)')
+        self.assertEqual(durable_intake.IntakeRun.objects.count(), 0)
+        response = self.client.post(reverse('durable_intake_action', args=[profile.pk]), export)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(json.loads(response.content)['runs'], [])
+        self.assertEqual(durable_intake.IntakeRun.objects.count(), 0)
+
+        self.assertEqual(self.client.post(reverse('select_profile'), {'profile_id': '1'}).status_code, 302)
+        self.assertEqual(self.client.session['selected_profile_id'], 1)
+        self.assertEqual(self.client.post(reverse('select_profile'),
+            {'profile_id': str(profile.pk)}).status_code, 302)
+        self.assertEqual(self.client.session['selected_profile_id'], profile.pk)
+        self.assertEqual(durable_intake.IntakeRun.objects.count(), 0)

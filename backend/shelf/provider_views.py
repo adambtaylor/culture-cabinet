@@ -232,7 +232,8 @@ def _state(request, profile):
         request.session[intake.SESSION_KEY] = state
     if durable.available() and _profiles(request.user, 'select').filter(pk=profile.pk).exists():
         before = deepcopy(state)
-        state = durable.upgrade(request.user, profile.pk, state, request.session.session_key)
+        state = durable.upgrade(request.user, profile.pk, state, request.session.session_key,
+            import_choices=False)
         if before.get('run_id') == state.get('run_id'):
             # Hydration recalculates scores; visible forms keep their server-owned order.
             removed = [key for key in before['current'] if key in state['choices']]
@@ -343,7 +344,8 @@ def select_profile(request):
     outgoing_id = request.session.get(SELECTION_KEY)
     outgoing = _profiles(request.user, 'select').filter(pk=outgoing_id).first() if outgoing_id else None
     old = intake.load(request.session, request.user.pk, outgoing.pk) if outgoing else None
-    if old and old.get('choices') and durable.available():
+    if (old and old.get('choices') and durable.available()
+            and durable.has_mutation_authority(request.user, outgoing.pk)):
         durable.upgrade(request.user, outgoing.pk, old, request.session.session_key)
     request.session.pop(intake.SESSION_KEY, None)
     request.session[SELECTION_KEY] = profile.pk
@@ -384,6 +386,10 @@ def action(request, profile_id):
     if any(len(request.POST.getlist(k)) != 1 for k in request.POST):
         raise intake.IntakeError()
     raw_actions = request.POST.getlist('action')
+    if len(raw_actions) == 1 and raw_actions[0] == 'export' and durable.available():
+        # Reject even malformed export forms before the invalid-form path loads
+        # or upgrades a pre-durable session.
+        durable.export_authority(request.user, profile.pk)
     if (len(raw_actions) == 1 and raw_actions[0] in
             ('start', 'search', 'browse', 'neighbors', 'refresh')
             and not _legacy_acquisition(request.user, profile.pk)):
@@ -400,10 +406,6 @@ def action(request, profile_id):
     queue = data.get('queue') or 'all'
     if operation in ('start', 'search', 'browse', 'neighbors', 'refresh') and not _legacy_acquisition(request.user, profile.pk):
         raise Http404
-    if operation == 'export' and durable.available():
-        # Refuse before loading or upgrading session state, so a denied export
-        # cannot create durable history, consume a receipt, or advance revision.
-        durable.export_authority(request.user, profile.pk)
     state = _state(request, profile)
     if _partial(request) and operation not in ('choose', 'correct'):
         raise intake.IntakeError()
@@ -518,6 +520,17 @@ def _store_durable(request, state):
     request.session.set_expiry(max(1, int(state['expires_at'] - time.time())))
 
 
+def _export_history_response(request, profile):
+    import json
+    body = json.dumps(durable.export_history(request.user, profile.pk), ensure_ascii=True)
+    _profile(request, profile.pk, 'select')
+    if len(body) > 2 * 1024 * 1024:
+        return HttpResponse('History exceeds the bounded export size.\n', status=413)
+    response = HttpResponse(body, content_type='application/json')
+    response['Content-Disposition'] = 'attachment; filename="human-intake.json"'
+    return response
+
+
 def _durable_action(request, profile, state, data):
     if not durable.available():
         return HttpResponse('Durable intake requires explicit operator preparation.\n', status=503)
@@ -550,6 +563,8 @@ def _durable_action(request, profile, state, data):
     operation = data['action']
     if operation != 'resume' and data.get('run_id') and str(data['run_id']) != state.get('run_id'):
         raise intake.IntakeError(409)
+    if operation == 'export':
+        return _export_history_response(request, profile)
     if operation == 'resume':
         if not data.get('run_id'):
             raise intake.IntakeError()
@@ -612,15 +627,6 @@ def _durable_action(request, profile, state, data):
     _profile(request, profile.pk, 'select')
     if state['expires_at'] <= time.time():
         raise intake.IntakeError(409)
-    if operation == 'export':
-        import json
-        body = json.dumps(durable.export_history(request.user, profile.pk), ensure_ascii=True)
-        _profile(request, profile.pk, 'select')
-        if len(body) > 2 * 1024 * 1024:
-            return HttpResponse('History exceeds the bounded export size.\n', status=413)
-        response = HttpResponse(body, content_type='application/json')
-        response['Content-Disposition'] = 'attachment; filename="human-intake.json"'
-        return response
     before = deepcopy(state)
     run, result = durable.commit(actor=request.user, profile_id=profile.pk, run_id=state['run_id'],
         revision=data['revision'], nonce=data['nonce'], payload=payload, state=state)

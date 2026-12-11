@@ -37,14 +37,19 @@ def authority(actor, profile_id):
         raise Http404
 
 
-def mutation_authority(actor, profile_id):
-    """Personal durable writes need both the selected profile and its current mutate grant."""
+def has_mutation_authority(actor, profile_id):
+    """Personal durable writes need both selection and the current mutate grant."""
     authority(actor, profile_id)
     kind = Profile.objects.filter(pk=profile_id).values_list('kind', flat=True).first()
     if kind == Profile.Kind.PERSONAL:
         from shelf.provider_views import _profiles
-        if not _profiles(actor, 'mutate').filter(pk=profile_id).exists():
-            raise Http404
+        return _profiles(actor, 'mutate').filter(pk=profile_id).exists()
+    return True
+
+
+def mutation_authority(actor, profile_id):
+    if not has_mutation_authority(actor, profile_id):
+        raise Http404
 
 
 def export_authority(actor, profile_id):
@@ -343,13 +348,15 @@ def replay(actor, profile_id, nonce, payload):
     return None
 
 
-def upgrade(actor, profile_id, state, session_key, *, create=False):
-    """Attach an owned run; never merge separate session histories."""
+def upgrade(actor, profile_id, state, session_key, *, create=False, import_choices=True):
+    """Attach an owned run; import prototype choices only for explicit actions."""
     if not available():
         return state
     if state.get('run_id'):
         return hydrate(owned(actor, profile_id, state['run_id']), state)
     if state.get('choices'):
+        if not import_choices:
+            return state
         run = import_state(actor=actor, profile_id=profile_id, state=state, session_key=session_key)
         return hydrate(run, state) if run else state
     if state.get('candidates'):
