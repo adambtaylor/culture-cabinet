@@ -308,13 +308,22 @@ class OrdinaryEnhanceCompositionTests(RecoveryCase):
             separate_status = service.status(self.ref, run_ref=status['run_ref'])
             self.assertEqual((separate_status['stage'], separate_status['code']), ('blocked', 'CAPABILITY_UNAVAILABLE'))
             outcomes = {row['category']: row for row in separate_status['category_outcomes']}
+            from shelf.category_registry import KEYS
+            self.assertEqual(tuple(row['category'] for row in separate_status['category_outcomes']), KEYS)
+            self.assertEqual(len(outcomes), 13)
             self.assertEqual((outcomes['book']['state'], outcomes['book']['code']), ('unavailable', 'AUTHORITY_DENIED'))
             self.assertEqual((outcomes['movie']['state'], outcomes['movie']['candidate_count']),
                              ('fresh', 1))
+            self.assertTrue(all((outcomes[key]['state'], outcomes[key]['code']) ==
+                ('unavailable', 'CAPABILITY_UNAVAILABLE') for key in KEYS if key not in ('book', 'movie')))
             source_use = {row['category']: row for row in separate_status['source_use']}
+            self.assertEqual(set(source_use), set(KEYS))
             self.assertEqual(source_use['movie']['model_eligible_count'], 1)
             row = SynthesisRun.objects.get(pk=status['run_ref'])
             self.assertEqual(row.attempts, 0)
+            self.assertEqual(len(row.collection_digest), 64)
+            self.assertEqual(service.status(self.ref, run_ref=status['run_ref'])['category_outcomes'],
+                             separate_status['category_outcomes'])
             self.assertEqual((media_calls.count(('hardcover', 'book_search')),
                 sum(source == 'tmdb_movie' for source, _ in media_calls), len(media_calls)), (1, 1, 2))
             self.assertEqual(probe_calls, ['probe'])
